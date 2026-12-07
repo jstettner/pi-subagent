@@ -114,7 +114,17 @@ Nested subagents are disabled. Child sessions do not receive the subagent skill.
 
 ## Serial mode
 
-A local server with one cache slot, such as Ollama with `OLLAMA_NUM_PARALLEL=1`, keeps only one conversation's prefix warm. Agents that interleave their model calls evict each other and re-prefill their whole context on every call. llama-server with `-np N` keeps N, and more agents than slots thrash the same way. `/serial` toggles serial mode: Pi sessions on a local provider then take turns on the model, through one of that model's locks, which each takes before its first model call. `ollama` has one lock. `llama-local` (llama-server `-np 8`) has eight, one of them reserved for parents: subagents share seven, and a parent takes the eighth without waiting in line, so it never waits for a child's whole task to end. Each provider has its own line (`LANES` in `serial.ts`), and so does a model listed there by itself by name (Ollama's `:tag` dropped), under any provider: Ollama's MLX engine gives each model its own runner and slots. `inkling-2-mini` has eight, one reserved for parents, to match `OLLAMA_NUM_PARALLEL=8`; without it, Ollama picks the count from free memory (two, here). The footer shows `serial: waiting (#N in queue)` or `serial: running`. While a session waits, it also reports a `serial` record of `blocked` to the terminal (OSC 7501), so Rex shows it as held; the record clears once it takes a lock.
+A local server with one cache slot, such as Ollama with `OLLAMA_NUM_PARALLEL=1`, keeps only one conversation's prefix warm. Agents that interleave their model calls evict each other and re-prefill their whole context on every call. llama-server with `-np N` keeps N, and more agents than slots thrash the same way. `/serial` toggles serial mode: Pi sessions on a local provider then take turns on the model, through one of that lane's locks, which each takes before its first model call. The footer shows `serial: waiting (#N in queue)` or `serial: running`. While a session waits, it also reports a `serial` record of `blocked` to the terminal (OSC 7501), so Rex shows it as held; the record clears once it takes a lock.
+
+Lanes live in `~/.pi/agent/serial-subagents/lanes.json`, keyed by model (exact id, or with Ollama's `:tag` dropped) for a model with slots of its own under any provider, or by provider name. Each entry has `slots` (the server's KV cache slots) and an optional `reserved` count (default `0`) held aside for parents so a parent never waits for a child's whole task to end; a bare number is shorthand for `{ "slots": N, "reserved": 0 }`. `ollama` defaults to `{ "slots": 1, "reserved": 0 }` and can be overridden or set to `null` to disable it. The file is re-read before each turn, so edits take effect in running sessions.
+
+```json
+{
+  "ollama": { "slots": 1 },
+  "my-mlx-model": { "slots": 8, "reserved": 1 },
+  "llama-local": { "slots": 4, "reserved": 1 }
+}
+```
 
 - A subagent holds the lock until its run settles, then the next in line, in arrival order, takes it.
 - A parent goes ahead of every waiting subagent, behind only the current holder, so its own work keeps a warm cache. It lets go when its run settles or when it blocks on a tool (a `subagent wait`, or any tool still running after 20 seconds), so its children run while it waits on them.

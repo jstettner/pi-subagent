@@ -116,6 +116,81 @@ export function serialEnabled(): boolean {
 }
 
 /**
+ * A local model's locks: `slots` in all, as many as its server has KV cache slots, of which `reserved` only parents
+ * take, so a parent never waits for one of its children's whole tasks to end.
+ */
+export interface SerialLane {
+	readonly slots: number;
+	readonly reserved: number;
+}
+
+const DEFAULT_SERIAL_LANES: ReadonlyArray<readonly [string, SerialLane]> = [
+	["ollama", { slots: 1, reserved: 0 }],
+];
+
+export function serialLanesPath(): string {
+	return join(getSerialDir(), "lanes.json");
+}
+
+function parseSerialLane(value: unknown): SerialLane | undefined {
+	if (typeof value === "number") {
+		if (!Number.isFinite(value) || Math.floor(value) < 1) return undefined;
+		return { slots: Math.floor(value), reserved: 0 };
+	}
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const raw = value as Record<string, unknown>;
+	if (typeof raw.slots !== "number" || !Number.isFinite(raw.slots) || Math.floor(raw.slots) < 1) return undefined;
+	const slots = Math.floor(raw.slots);
+	const rawReserved = raw.reserved === undefined ? 0 : raw.reserved;
+	if (typeof rawReserved !== "number" || !Number.isFinite(rawReserved)) return undefined;
+	const reserved = Math.min(slots - 1, Math.max(0, Math.floor(rawReserved)));
+	return { slots, reserved };
+}
+
+/**
+ * Serial mode's lanes: keyed by model (exact id or with Ollama's `:tag` dropped) for a model with slots of its own,
+ * or by provider. Defaults to `ollama` with one lock; `~/.pi/agent/serial-subagents/lanes.json` merges on top, and
+ * a `null` entry removes a default. Re-read on each lookup so edits apply without restarting running sessions.
+ */
+export function readSerialLanes(): Map<string, SerialLane> {
+	const lanes = new Map<string, SerialLane>(DEFAULT_SERIAL_LANES);
+	const file = serialLanesPath();
+	if (!existsSync(file)) return lanes;
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return lanes;
+		for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+			if (value === null) {
+				lanes.delete(key);
+				continue;
+			}
+			const lane = parseSerialLane(value);
+			if (lane) lanes.set(key, lane);
+		}
+	} catch {
+		// Keep defaults if the file is unreadable or mid-edit.
+	}
+	return lanes;
+}
+
+/** The lane a model call waits in, and its id: exact model id, then model without `:tag`, then provider. */
+export function laneFor(
+	provider: string,
+	model: string,
+	lanes: ReadonlyMap<string, SerialLane> = readSerialLanes(),
+): [string, SerialLane] | undefined {
+	const exact = lanes.get(model);
+	if (exact) return [model, exact];
+	const base = model.split(":")[0];
+	if (base !== model) {
+		const own = lanes.get(base);
+		if (own) return [base, own];
+	}
+	const shared = lanes.get(provider);
+	return shared && [provider, shared];
+}
+
+/**
  * Extensions children load besides this one, since `--no-extensions` drops every other: one path per line in
  * `~/.pi/agent/subagent-extensions`, `~` for the home directory and relative paths from the agent directory.
  * Blank lines and lines starting with `#` are ignored, and so are paths that don't exist.

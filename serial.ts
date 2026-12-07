@@ -3,9 +3,10 @@
  * calls than its server has KV cache slots. A server such as Ollama with OLLAMA_NUM_PARALLEL=1 keeps
  * one slot, and llama-server `-np N` keeps N, so more agents than slots evict each other and re-prefill
  * their whole context on every call. Here each session takes one of its lane's locks before its first
- * model call and keeps it while it works, so each follow-up call only prefills what's new. Each provider
- * has its own line and locks (`LANES`), and so does a model listed there by itself: Ollama's MLX engine
- * gives each model its own runner and slots.
+ * model call and keeps it while it works, so each follow-up call only prefills what's new. Each configured
+ * provider has its own line and locks (`~/.pi/agent/serial-subagents/lanes.json`, defaulting to `ollama` with
+ * one slot), and so does a model listed there by itself: Ollama's MLX engine gives each model its own runner
+ * and slots.
  *
  * The locks live in a lock server (serial-server.ts) on the machine that serves the model, so sessions
  * on other machines reaching it over the tailnet wait in the same line as local ones:
@@ -36,32 +37,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, isToolCallEventType } from "@earendil-works/pi-coding-agent";
-import { getSerialDir, serialEnabled } from "./shared.ts";
-
-/**
- * A local model's locks: `slots` in all, as many as its server has KV cache slots, of which `reserved` only parents
- * take, so a parent never waits for one of its children's whole tasks to end.
- */
-interface Lane {
-	readonly slots: number;
-	readonly reserved: number;
-}
-
-/** Keyed by model (Ollama's `:tag` dropped) for a model with slots of its own, or else by provider. */
-const LANES: ReadonlyMap<string, Lane> = new Map([
-	["inkling-2-mini", { slots: 8, reserved: 1 }], // OLLAMA_NUM_PARALLEL=8, MLX runner
-	["ollama", { slots: 1, reserved: 0 }],
-	["llama-local", { slots: 8, reserved: 1 }], // llama-server -np 8
-]);
-
-/** The lane a model call waits in, and its id: the model's own lane if it has one, else its provider's. */
-function laneFor(provider: string, model: string): [string, Lane] | undefined {
-	const own = model.split(":")[0];
-	const lane = LANES.get(own);
-	if (lane) return [own, lane];
-	const shared = LANES.get(provider);
-	return shared && [provider, shared];
-}
+import { getSerialDir, laneFor, serialEnabled, type SerialLane } from "./shared.ts";
 
 const LOCAL_PORT = Number(process.env.PI_SERIAL_PORT) || 11500;
 const LOCAL_SERVER = `http://127.0.0.1:${LOCAL_PORT}`;
@@ -172,7 +148,7 @@ export function registerSerial(pi: ExtensionAPI, isChild: boolean): void {
 		} catch {} // ctx goes stale once the session shuts down
 	};
 
-	const acquire = async (ctx: ExtensionContext, server: string, laneId: string, lane: Lane): Promise<void> => {
+	const acquire = async (ctx: ExtensionContext, server: string, laneId: string, lane: SerialLane): Promise<void> => {
 		const { theme } = ctx.ui;
 		const where = server === LOCAL_SERVER ? laneId : `${laneId} on ${new URL(server).hostname.split(".")[0]}`;
 		let failures = 0;
