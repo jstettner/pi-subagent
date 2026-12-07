@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
-import { laneFor, readSerialLanes, serialLanesPath } from "./shared.ts";
+import { createSerialServer } from "./serial-server.ts";
+import { laneFor, readConfiguredSerialLanes, readSerialLanes, serialLanesPath } from "./shared.ts";
 
 let root: string;
 let savedAgentDir: string | undefined;
@@ -80,4 +82,85 @@ test("clamps reserved and ignores invalid entries or malformed JSON", () => {
 	writeLanes("{not valid json");
 	assert.deepEqual(laneFor("ollama", "m"), ["ollama", { slots: 1, reserved: 0 }]);
 	assert.equal(laneFor("clamped", "m"), undefined);
+});
+
+async function withServer(fn: (baseUrl: string) => Promise<void>): Promise<void> {
+	const server = createSerialServer();
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const { port } = server.address() as AddressInfo;
+	try {
+		await fn(`http://127.0.0.1:${port}`);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	}
+}
+
+async function postJson(url: string, body: object): Promise<Record<string, unknown>> {
+	const res = await fetch(url, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body),
+	});
+	assert.equal(res.status, 200);
+	return (await res.json()) as Record<string, unknown>;
+}
+
+test("serial server prefers host lanes.json over stale client shape and applies live edits", async () => {
+	writeLanes({ "qwen4-35b-a3b": { slots: 3, reserved: 1 } });
+
+	await withServer(async (baseUrl) => {
+		const acquire = (holder: string, shape = { slots: 3, reserved: 1 }) =>
+			postJson(`${baseUrl}/acquire`, { lane: "qwen4-35b-a3b", ...shape, holder, child: true });
+
+		assert.deepEqual(await acquire("c1"), { held: 0 });
+		assert.deepEqual(await acquire("c2"), { held: 1 });
+		assert.deepEqual(await acquire("c3"), { ahead: 1 });
+
+		// Host drops reserved to 0: even though c3 still sends stale reserved: 1, it gets slot 2.
+		writeLanes({ "qwen4-35b-a3b": { slots: 3, reserved: 0 } });
+		assert.deepEqual(await acquire("c3", { slots: 3, reserved: 1 }), { held: 2 });
+
+		const status = (await (await fetch(`${baseUrl}/status`)).json()) as {
+			lanes: Record<string, { slots: (string | null)[]; reserved: number }>;
+		};
+		assert.equal(status.lanes["qwen4-35b-a3b"].reserved, 0);
+		assert.deepEqual(status.lanes["qwen4-35b-a3b"].slots, ["c1", "c2", "c3"]);
+	});
+});
+
+test("serial server falls back to client shape when host lanes.json omits the lane", async () => {
+	assert.equal(readConfiguredSerialLanes().size, 0);
+
+	await withServer(async (baseUrl) => {
+		const acquire = (holder: string) =>
+			postJson(`${baseUrl}/acquire`, { lane: "ollama", slots: 2, reserved: 0, holder, child: true });
+
+		assert.deepEqual(await acquire("c1"), { held: 0 });
+		assert.deepEqual(await acquire("c2"), { held: 1 });
+		assert.deepEqual(await acquire("c3"), { ahead: 1 });
+	});
+});
+
+test("serial server drops a holder from its previous lane when it switches lanes", async () => {
+	await withServer(async (baseUrl) => {
+		assert.deepEqual(
+			await postJson(`${baseUrl}/acquire`, { lane: "lane-a", slots: 1, reserved: 0, holder: "c1", child: true }),
+			{ held: 0 },
+		);
+		assert.deepEqual(
+			await postJson(`${baseUrl}/acquire`, { lane: "lane-a", slots: 1, reserved: 0, holder: "c2", child: true }),
+			{ ahead: 1 },
+		);
+		// c2 moves to lane-b; its stale ticket in lane-a should be removed.
+		assert.deepEqual(
+			await postJson(`${baseUrl}/acquire`, { lane: "lane-b", slots: 1, reserved: 0, holder: "c2", child: true }),
+			{ held: 0 },
+		);
+
+		const status = (await (await fetch(`${baseUrl}/status`)).json()) as {
+			lanes: Record<string, { line: string[] }>;
+		};
+		assert.deepEqual(status.lanes["lane-a"].line, ["c1"]);
+		assert.deepEqual(status.lanes["lane-b"].line, ["c2"]);
+	});
 });

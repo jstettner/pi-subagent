@@ -147,6 +147,36 @@ function parseSerialLane(value: unknown): SerialLane | undefined {
 	return { slots, reserved };
 }
 
+function readSerialLanesFile(): Map<string, SerialLane | null> {
+	const entries = new Map<string, SerialLane | null>();
+	const file = serialLanesPath();
+	if (!existsSync(file)) return entries;
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return entries;
+		for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+			if (value === null) {
+				entries.set(key, null);
+				continue;
+			}
+			const lane = parseSerialLane(value);
+			if (lane) entries.set(key, lane);
+		}
+	} catch {
+		// Keep defaults if the file is unreadable or mid-edit.
+	}
+	return entries;
+}
+
+/** Valid lane entries explicitly present in `~/.pi/agent/serial-subagents/lanes.json`, without defaults. */
+export function readConfiguredSerialLanes(): Map<string, SerialLane> {
+	const lanes = new Map<string, SerialLane>();
+	for (const [key, value] of readSerialLanesFile()) {
+		if (value !== null) lanes.set(key, value);
+	}
+	return lanes;
+}
+
 /**
  * Serial mode's lanes: keyed by model (exact id or with Ollama's `:tag` dropped) for a model with slots of its own,
  * or by provider. Defaults to `ollama` with one lock; `~/.pi/agent/serial-subagents/lanes.json` merges on top, and
@@ -154,21 +184,9 @@ function parseSerialLane(value: unknown): SerialLane | undefined {
  */
 export function readSerialLanes(): Map<string, SerialLane> {
 	const lanes = new Map<string, SerialLane>(DEFAULT_SERIAL_LANES);
-	const file = serialLanesPath();
-	if (!existsSync(file)) return lanes;
-	try {
-		const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return lanes;
-		for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-			if (value === null) {
-				lanes.delete(key);
-				continue;
-			}
-			const lane = parseSerialLane(value);
-			if (lane) lanes.set(key, lane);
-		}
-	} catch {
-		// Keep defaults if the file is unreadable or mid-edit.
+	for (const [key, value] of readSerialLanesFile()) {
+		if (value === null) lanes.delete(key);
+		else lanes.set(key, value);
 	}
 	return lanes;
 }

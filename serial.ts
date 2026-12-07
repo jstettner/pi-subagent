@@ -37,7 +37,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, isToolCallEventType } from "@earendil-works/pi-coding-agent";
-import { getSerialDir, laneFor, serialEnabled, type SerialLane } from "./shared.ts";
+import { getSerialDir, laneFor, serialEnabled } from "./shared.ts";
 
 const LOCAL_PORT = Number(process.env.PI_SERIAL_PORT) || 11500;
 const LOCAL_SERVER = `http://127.0.0.1:${LOCAL_PORT}`;
@@ -148,12 +148,15 @@ export function registerSerial(pi: ExtensionAPI, isChild: boolean): void {
 		} catch {} // ctx goes stale once the session shuts down
 	};
 
-	const acquire = async (ctx: ExtensionContext, server: string, laneId: string, lane: SerialLane): Promise<void> => {
+	const acquire = async (ctx: ExtensionContext, server: string, provider: string, modelId: string): Promise<void> => {
 		const { theme } = ctx.ui;
-		const where = server === LOCAL_SERVER ? laneId : `${laneId} on ${new URL(server).hostname.split(".")[0]}`;
 		let failures = 0;
 		waitingOn = server;
 		while (!ctx.signal?.aborted && serialEnabled()) {
+			const found = laneFor(provider, modelId);
+			if (!found) break;
+			const [laneId, lane] = found;
+			const where = server === LOCAL_SERVER ? laneId : `${laneId} on ${new URL(server).hostname.split(".")[0]}`;
 			let reply: Record<string, unknown>;
 			try {
 				reply = await call(server, "acquire", { lane: laneId, ...lane, holder, child: isChild });
@@ -201,7 +204,7 @@ export function registerSerial(pi: ExtensionAPI, isChild: boolean): void {
 		const found = laneFor(ctx.model.provider, ctx.model.id);
 		const server = found && lockServer(ctx.model.baseUrl);
 		if (!found || !server || (unreachableUntil.get(server) ?? 0) > Date.now()) return;
-		await acquire(ctx, server, ...found);
+		await acquire(ctx, server, ctx.model.provider, ctx.model.id);
 	});
 
 	// Hold through retries, compactions and queued follow-ups; let go once the run is over.
