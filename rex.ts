@@ -22,8 +22,8 @@ export function currentRexSession(): string {
 }
 
 /** Run a rex CLI command and return its JSON output, if any. Throws with rex's error message on failure. */
-export function rex(args: string[]): Record<string, unknown> {
-	const result = spawnSync(rexBin(), args, { encoding: "utf8" });
+export function rex(args: string[], input?: string): Record<string, unknown> {
+	const result = spawnSync(rexBin(), args, { encoding: "utf8", input });
 	if (result.error) throw result.error;
 	if (result.status !== 0) {
 		const message = result.stderr.trim().replace(/^Error: /, "");
@@ -39,9 +39,9 @@ export function rex(args: string[]): Record<string, unknown> {
 }
 
 /** Like `rex`, but swallows failures. Used for best-effort display updates and cleanup. */
-export function tryRex(args: string[]): Record<string, unknown> | undefined {
+export function tryRex(args: string[], input?: string): Record<string, unknown> | undefined {
 	try {
-		return rex(args);
+		return rex(args, input);
 	} catch {
 		return undefined;
 	}

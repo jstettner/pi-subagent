@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import { promisify } from "node:util";
 import { killRun, launchRun, readMetadata, writeMetadata, type RunMetadata } from "./shared.ts";
+
+interface RecordedCall {
+	args: string[];
+	input?: Record<string, unknown>;
+}
 
 let root: string;
 let savedEnv: NodeJS.ProcessEnv;
@@ -25,7 +30,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const root = process.env.REX_TEST_ROOT;
 const args = process.argv.slice(2);
-fs.appendFileSync(path.join(root, "calls.jsonl"), JSON.stringify(args) + "\\n");
+const stdin = args.includes("-") ? fs.readFileSync(0, "utf8") : "";
+const input = stdin.trim() ? JSON.parse(stdin) : undefined;
+fs.appendFileSync(path.join(root, "calls.jsonl"), JSON.stringify({ args, input }) + "\\n");
 const blocks = JSON.parse(fs.readFileSync(path.join(root, "blocks.json"), "utf8"));
 const emit = value => console.log(JSON.stringify(value));
 if (args[0] === "block" && args[1] === "inspect") {
@@ -36,15 +43,13 @@ if (args[0] === "block" && args[1] === "inspect") {
   const block = blocks[args[5]];
   if (!block) process.exit(1);
   emit(block.exited ? { last_exit: { exit_code: 0 } } : { child: { pid: 123 } });
-} else if (args[0] === "split") {
-  const delay = Number(process.env.REX_TEST_SPLIT_DELAY_MS ?? 0);
-  if (delay) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
-  const target = args[args.indexOf("-b") + 1];
-  const id = "child-" + args[args.indexOf("--label") + 1];
+} else if (args[0] === "do") {
+  const id = "child-" + input.label;
+  const layerId = "layer-" + input.label;
   const current = JSON.parse(fs.readFileSync(path.join(root, "blocks.json"), "utf8"));
-  current[id] = { window_id: current[target].window_id };
+  current[id] = { window_id: input.window_id };
   fs.writeFileSync(path.join(root, "blocks.json"), JSON.stringify(current));
-  emit({ block_ids: [id, target] });
+  emit({ layer_id: layerId, block_ids: [id], revision: 1 });
 } else if (args[0] !== "block" || args[1] !== "close") {
   process.exit(1);
 }
@@ -72,18 +77,10 @@ function run(handle: string, overrides: Partial<RunMetadata> = {}): RunMetadata 
 	return metadata;
 }
 
-function sibling(overrides: Partial<RunMetadata> = {}): RunMetadata {
-	blocks.sibling = { window_id: "parent-window" };
-	return run("sibling", {
-		rex: { sessionId: "rex-session", parentBlockId: "parent", blockId: "sibling", windowId: "parent-window" },
-		...overrides,
-	});
-}
-
-function launch(metadata: RunMetadata): string[] {
+function launch(metadata: RunMetadata): RecordedCall {
 	writeFileSync(join(root, "blocks.json"), JSON.stringify(blocks));
 	launchRun(metadata, ["Task: test"]);
-	return calls().find(args => args[0] === "split")!;
+	return calls().findLast(call => call.args[0] === "do")!;
 }
 
 /** Launch in a separate process, as concurrent `subagent spawn` commands do. */
@@ -95,93 +92,78 @@ launchRun(readMetadata(process.argv[2]), ["Task: test"]);
 	await promisify(execFile)(process.execPath, [script, metadata.runDir]);
 }
 
-function calls(): string[][] {
-	return readFileSync(join(root, "calls.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+function calls(): RecordedCall[] {
+	return readFileSync(join(root, "calls.jsonl"), "utf8")
+		.trim()
+		.split("\n")
+		.filter(Boolean)
+		.map(line => JSON.parse(line) as RecordedCall);
 }
 
 function option(args: string[], name: string): string {
 	return args[args.indexOf(name) + 1];
 }
 
-test("first child opens below the parent at 35%, preserving focus and launch arguments", () => {
+test("child opens in a minimized floating pane in the parent's window, preserving focus and launch arguments", () => {
 	const metadata = run("first", { name: "Reviewer" });
-	const args = launch(metadata);
-	assert.equal(option(args, "-b"), "parent");
-	assert.equal(option(args, "--split"), "below");
-	assert.equal(option(args, "--ratio"), "35");
-	assert.equal(option(args, "--label"), "Reviewer");
-	assert.equal(option(args, "-c"), root);
-	assert.ok(args.includes("--focus=false"));
-	assert.equal(args.at(-1), "Task: test");
+	const call = launch(metadata);
+	const script = option(call.args, "-e");
+	assert.equal(option(call.args, "-s"), "rex-session");
+	assert.equal(option(call.args, "--args"), "-");
+	assert.ok(call.args.includes("--json"));
+	assert.match(script, /rex\.session\.new_layer/);
+	assert.match(script, /focus\s*=\s*false/);
+	assert.match(script, /rex\.session\.set_layer_state/);
+	assert.match(script, /state\s*=\s*"minimized"/);
+	assert.equal(call.input?.window_id, "parent-window");
+	assert.deepEqual(call.input?.bounds, [0.1, 0.1, 0.8, 0.8]);
+	assert.equal(call.input?.label, "Reviewer");
+	assert.equal(call.input?.cwd, root);
+	assert.equal((call.input?.command as string[]).at(-1), "Task: test");
 	assert.deepEqual(readMetadata(metadata.runDir)?.rex, {
-		sessionId: "rex-session", parentBlockId: "parent", blockId: "child-Reviewer", windowId: "parent-window",
+		sessionId: "rex-session",
+		parentBlockId: "parent",
+		blockId: "child-Reviewer",
+		windowId: "parent-window",
+		layerId: "layer-Reviewer",
 	});
 });
 
-test("concurrent spawns open one child below the parent and split the other beside it", async () => {
-	process.env.REX_TEST_SPLIT_DELAY_MS = "300";
+test("concurrent spawns each open their own floating pane in the parent's window", async () => {
 	writeFileSync(join(root, "blocks.json"), JSON.stringify(blocks));
 	await Promise.all([launchElsewhere(run("one")), launchElsewhere(run("two"))]);
-	const [first, second] = calls().filter(args => args[0] === "split");
-	assert.equal(option(first, "-b"), "parent");
-	assert.equal(option(first, "--split"), "below");
-	assert.equal(option(second, "-b"), `child-${option(first, "--label")}`);
-	assert.equal(option(second, "--split"), "right");
+	const launches = calls().filter(call => call.args[0] === "do");
+	assert.equal(launches.length, 2);
+	assert.deepEqual(
+		launches.map(call => call.input?.label).sort(),
+		["one", "two"],
+	);
+	for (const call of launches) {
+		assert.equal(call.input?.window_id, "parent-window");
+	}
+	assert.ok(calls().every(call => call.args[0] !== "split"));
 });
-
-test("a placement lock left by a dead process does not block spawning", () => {
-	const lock = join(root, "subagents", "placement.lock");
-	mkdirSync(join(root, "subagents"), { recursive: true });
-	writeFileSync(lock, String(2 ** 31 - 2));
-	const args = launch(run("first"));
-	assert.equal(option(args, "-b"), "parent");
-	assert.equal(existsSync(lock), false);
-});
-
-test("additional children split a live sibling to the right, never the parent", () => {
-	sibling();
-	const args = launch(run("second"));
-	assert.equal(option(args, "-b"), "sibling");
-	assert.equal(option(args, "--split"), "right");
-	assert.equal(option(args, "--ratio"), "50");
-});
-
-for (const kind of ["exited", "closed", "moved", "other-parent", "legacy-tab", "other-session"] as const) {
-	test(`does not anchor to a ${kind} sibling`, () => {
-		const previous = sibling();
-		if (kind === "exited") blocks.sibling.exited = true;
-		if (kind === "closed") delete blocks.sibling;
-		if (kind === "moved") blocks.sibling.window_id = "another-window";
-		if (kind === "other-parent") previous.parentSessionId = "another-pi-parent";
-		if (kind === "legacy-tab") delete previous.rex!.parentBlockId;
-		if (kind === "other-session") previous.rex!.sessionId = "another-rex-session";
-		writeMetadata(previous);
-		const args = launch(run("next"));
-		assert.equal(option(args, "-b"), "parent");
-		assert.equal(option(args, "--split"), "below");
-	});
-}
 
 test("resume anchors to the current parent block instead of stale placement", () => {
-	sibling();
 	process.env.REX_BLOCK = "resumed-parent";
 	blocks["resumed-parent"] = { window_id: "resumed-window" };
-	const metadata = run("resumed", { rex: { sessionId: "rex-session", parentBlockId: "parent" } });
-	const args = launch(metadata);
-	assert.equal(option(args, "-b"), "resumed-parent");
+	const metadata = run("resumed", { rex: { sessionId: "rex-session", parentBlockId: "parent", windowId: "parent-window" } });
+	const call = launch(metadata);
+	assert.equal(call.input?.window_id, "resumed-window");
+	assert.equal(readMetadata(metadata.runDir)?.rex?.parentBlockId, "resumed-parent");
 	assert.equal(readMetadata(metadata.runDir)?.rex?.windowId, "resumed-window");
 });
 
-test("missing parent fails instead of splitting the focused pane or creating a tab", () => {
+test("missing parent fails instead of creating a floating layer or window", () => {
 	delete blocks.parent;
 	assert.throws(() => launch(run("orphan")), /parent Rex block is no longer available/);
-	assert.ok(calls().every(args => args[0] !== "split" && args[0] !== "window"));
+	assert.ok(calls().every(call => call.args[0] !== "do" && call.args[0] !== "split" && call.args[0] !== "window"));
 });
 
 test("stopping a child closes only its block", () => {
 	const metadata = run("first");
 	launch(metadata);
 	killRun(readMetadata(metadata.runDir)!);
-	assert.deepEqual(calls().at(-1), ["block", "close", "-s", "rex-session", "child-first"]);
-	assert.ok(calls().every(args => args[0] !== "window"));
+	assert.deepEqual(calls().at(-1)?.args, ["block", "close", "-s", "rex-session", "child-first"]);
+	assert.ok(calls().every(call => call.args[0] !== "window"));
 });

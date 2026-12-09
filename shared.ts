@@ -43,10 +43,11 @@ export interface HerdrPlacement {
 export interface RexPlacement {
 	/** Rex session of the spawning parent; the child's block lives there. */
 	sessionId: string;
-	/** Parent block whose lower area hosts this run and its siblings. */
+	/** Parent block whose window hosts this run. */
 	parentBlockId?: string;
 	blockId?: string;
 	windowId?: string;
+	layerId?: string;
 }
 
 export interface RunMetadata {
@@ -607,10 +608,40 @@ function rexBlockWindow(sessionId: string, blockId: string): string | undefined 
 	return block?.window_id;
 }
 
+const REX_FLOATING_BOUNDS = [0.1, 0.1, 0.8, 0.8] as const;
+
 /**
- * Split below the parent for the first child, then split siblings to the right within that lower area.
- * Rex passes the command's arguments through unchanged and closes the block when pi exits, so block liveness
- * tracks the child process.
+ * Create a floating layer and minimize it over one Rex connection so the pane doesn't flash open between calls.
+ * Minimizing is best-effort (e.g. Rex refuses to minimize a window's only visible pane).
+ */
+const REX_NEW_MINIMIZED_LAYER_SCRIPT = [
+	"local created, err = rex.session.new_layer({",
+	"  window_id = rex.args.window_id,",
+	"  bounds = rex.args.bounds,",
+	"  focus = false,",
+	"  layout = {",
+	"    block = {",
+	'      flavor = "com.superlogical.terminal.shell",',
+	"      label = rex.args.label,",
+	"      options = {",
+	"        cwd = rex.args.cwd,",
+	"        command = rex.args.command,",
+	"      },",
+	"    },",
+	"  },",
+	"})",
+	"if not created then error(err) end",
+	"pcall(rex.session.set_layer_state, {",
+	"  layer_id = created.layer_id,",
+	'  state = "minimized",',
+	"})",
+	"return created",
+].join("\n");
+
+/**
+ * Open each child in its own minimized floating pane in the parent's window without taking focus.
+ * Rex passes the command's arguments through unchanged and closes the block and its floating layer
+ * when pi exits, so block liveness tracks the child process.
  */
 function launchRexRun(metadata: RunMetadata, initialArgs: string[]): void {
 	const placement = metadata.rex;
@@ -621,54 +652,21 @@ function launchRexRun(metadata: RunMetadata, initialArgs: string[]): void {
 	if (!parentBlockId || !windowId) throw new Error("The parent Rex block is no longer available");
 	const command = piCommand(metadata, initialArgs);
 	const label = metadata.name ?? metadata.handle;
-	withPlacementLock(() => placeRexBlock(metadata, sessionId, parentBlockId, windowId, label, command));
-}
-
-function placeRexBlock(
-	metadata: RunMetadata,
-	sessionId: string,
-	parentBlockId: string,
-	windowId: string,
-	label: string,
-	command: string[],
-): void {
-	const sibling = listRuns(metadata.parentSessionId)
-		.filter(
-			(run) =>
-				run.handle !== metadata.handle &&
-				run.parentSessionId !== undefined &&
-				runBackend(run) === "rex" &&
-				run.rex?.sessionId === sessionId &&
-				run.rex.parentBlockId === parentBlockId &&
-				run.rex.blockId !== undefined &&
-				run.rex.windowId === windowId,
-		)
-		.reverse()
-		.find((run) => rexBlockWindow(sessionId, run.rex!.blockId!) === windowId && runIsAlive(run));
-
-	const siblingBlockId = sibling?.rex?.blockId;
-	const split = rex([
-		"split",
-		"-s",
-		sessionId,
-		"-b",
-		siblingBlockId ?? parentBlockId,
-		"--split",
-		siblingBlockId ? "right" : "below",
-		"--ratio",
-		siblingBlockId ? "50" : "35",
-		"-c",
-		metadata.cwd,
-		"--label",
-		label,
-		"--focus=false",
-		"--json",
-		"--",
-		...command,
-	]);
-	const blockId = (split.block_ids as string[])[0];
+	const created = rex(
+		["do", "-s", sessionId, "--args", "-", "--json", "-e", REX_NEW_MINIMIZED_LAYER_SCRIPT],
+		JSON.stringify({
+			window_id: windowId,
+			bounds: REX_FLOATING_BOUNDS,
+			label,
+			cwd: metadata.cwd,
+			command,
+		}),
+	);
+	const blockId = Array.isArray(created.block_ids) ? (created.block_ids[0] as string | undefined) : undefined;
+	const layerId = typeof created.layer_id === "string" ? created.layer_id : undefined;
+	if (!blockId) throw new Error("Rex did not return a block ID for the new floating pane");
 	updateMetadata(metadata.runDir, {
-		rex: { ...readMetadata(metadata.runDir)?.rex, sessionId, parentBlockId, blockId, windowId },
+		rex: { ...readMetadata(metadata.runDir)?.rex, sessionId, parentBlockId, blockId, windowId, layerId },
 	});
 }
 

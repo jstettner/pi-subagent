@@ -85,9 +85,9 @@ With herdr:
 
 With Rex:
 
-- The first child opens below the parent's pane without taking focus. Additional children split side by side within that lower area. Stopping the last child restores the parent's space; no separate tab is opened. The CLI requests 35% height for the lower area, though Rex versions that ignore `--ratio` use 50%.
+- Each child opens in its own minimized floating pane in the parent's window without taking focus. Stopping a child closes its block and floating layer, leaving the parent's layout untouched.
 - Each child's block is labeled with its name, and `subagent rename` updates the label.
-- `/subagent` focuses the child's block; `subagent status` prints the matching `rex focus` command.
+- `/subagent` restores and focuses the child's floating pane; `subagent status` prints the matching `rex focus` command.
 - `--worktree` is not supported; it needs herdr.
 
 To render herdr children nested under their parent in the agents sidebar, add this to `~/.config/herdr/config.toml`:
